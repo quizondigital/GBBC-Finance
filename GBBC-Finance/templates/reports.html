@@ -11,7 +11,18 @@
     <p class="muted">Review totals and prepare authorized giving exports.</p>
   </div>
   {% if can('detail_reports') %}
-  <a class="button secondary" href="{{ url_for('report_xlsx') ~ '?' ~ request.query_string.decode('utf-8') }}">Download Excel report</a>
+  <form method="get" action="{{ url_for('report_xlsx') }}" class="report-export">
+    {% for key, values in request.args.lists() if key != 'hide_subfunds' %}
+      {% for value in values %}
+      <input type="hidden" name="{{ key }}" value="{{ value }}">
+      {% endfor %}
+    {% endfor %}
+    <label class="checkbox-row">
+      <input type="checkbox" name="hide_subfunds" value="1">
+      Hide Sub-funds from report
+    </label>
+    <button class="button secondary" type="submit">Download Excel report</button>
+  </form>
   {% endif %}
 </div>
 <section class="card form-card">

@@ -912,7 +912,7 @@ def test_reports_pagination_keeps_filters(client):
     assert 'pager-goto' in page2
     fifty = client.get('/reports?year_id=1&start_date=2026-02-01&end_date=2026-02-28&per_page=50').data.decode()
     assert '1-40 of 40' in fifty or '1-' in fifty and 'of 40' in fifty
-    assert 'per_page=50' in fifty
+    assert 'name="per_page" value="50"' in fifty
 
 def test_contributions_sortable_default_date_desc(client):
     login(client, 'sally@example.org')
@@ -1211,7 +1211,7 @@ def test_reports_filter_methods_and_funds(client):
     methods = client.get('/reports?method=Check&method=Cash').data.decode()
     assert '$565.00' in methods
     assert '$15.00' not in methods
-    assert 'method=Check' in methods and 'method=Cash' in methods
+    assert 'name="method" value="Check"' in methods and 'name="method" value="Cash"' in methods
     funds = client.get(f'/reports?fund_id={general_id}&fund_id={missions_id}').data.decode()
     assert '$580.00' in funds
     general_only = client.get(f'/reports?fund_id={general_id}').data.decode()
@@ -1239,3 +1239,39 @@ def test_reports_filter_methods_and_funds(client):
     assert '$255.00' in leader
     assert 'Ada Member' not in leader
     assert client.get('/reports?person_id=1').status_code == 403
+
+def test_excel_report_can_hide_subfunds(client):
+    from decimal import Decimal
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from app import GiftAllocation, SubFund
+    login(client, 'sally@example.org')
+    page = client.get('/reports?year_id=1').data
+    assert b'Hide Sub-funds from report' in page
+    assert b'name="hide_subfunds"' in page
+    assert b'Download Excel report' in page
+    assert b'name="year_id" value="1"' in page
+    with client.application.app_context():
+        missions = db.session.scalar(db.select(Fund).filter_by(name='Missions Fund'))
+        ryan = SubFund(fund=missions, name='Ryan David', active=True)
+        db.session.add(ryan)
+        db.session.flush()
+        gift = Gift(
+            person_id=1, fiscal_year_id=1, fund_id=missions.id, date=date(2026, 3, 1),
+            amount=Decimal('80.00'), method='Check', entered_by_id=1,
+        )
+        db.session.add(gift)
+        db.session.flush()
+        db.session.add(GiftAllocation(gift=gift, fund_id=missions.id, subfund_id=ryan.id, amount=Decimal('80.00'), sort_order=0))
+        db.session.commit()
+
+    def fund_labels(response):
+        sheet = load_workbook(BytesIO(response.data)).active
+        return [row[7] for row in sheet.iter_rows(min_row=2, max_row=sheet.max_row - 1, values_only=True)]
+
+    shown = client.get('/reports/export.xlsx?year_id=1')
+    assert shown.status_code == 200
+    assert fund_labels(shown) == ['Missions Fund — Ryan David']
+    hidden = client.get('/reports/export.xlsx?year_id=1&hide_subfunds=1')
+    assert hidden.status_code == 200
+    assert fund_labels(hidden) == ['Missions Fund']

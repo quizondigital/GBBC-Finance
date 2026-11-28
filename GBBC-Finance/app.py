@@ -1045,11 +1045,11 @@ def allocation_fund_rows(gift):
         return []
     return [(gift.fund_id, gift.fund.name, gift.fund.name, gift.amount or Decimal('0'))]
 
-def statement_lines_for_funds(gift, fund_ids):
+def statement_lines_for_funds(gift, fund_ids, include_subfunds=True):
     """Itemized lines, limited to the selected main funds when a fund filter is set."""
     selected = set(fund_ids or [])
     if not selected:
-        return gift_statement_lines(gift)
+        return gift_statement_lines(gift, include_subfunds=include_subfunds)
     allocations = list(gift.allocations or [])
     if allocations:
         lines = []
@@ -1057,7 +1057,7 @@ def statement_lines_for_funds(gift, fund_ids):
             if alloc.fund is None or alloc.fund_id not in selected:
                 continue
             label = alloc.fund.name
-            if alloc.subfund is not None:
+            if include_subfunds and alloc.subfund is not None:
                 label = f'{label} — {alloc.subfund.name}'
             lines.append((gift.date, label, alloc.amount))
         return lines
@@ -1096,14 +1096,14 @@ def gift_fund_label(gift):
             parts.append(group['name'])
     return ', '.join(parts)
 
-def gift_statement_lines(gift):
+def gift_statement_lines(gift, include_subfunds=True):
     allocations = list(gift.allocations or [])
     if not allocations:
         return [(gift.date, gift.fund.name if gift.fund is not None else '', gift.amount)]
     lines = []
     for alloc in allocations:
         label = alloc.fund.name
-        if alloc.subfund is not None:
+        if include_subfunds and alloc.subfund is not None:
             label = f'{label} — {alloc.subfund.name}'
         lines.append((gift.date, label, alloc.amount))
     return lines
@@ -3309,10 +3309,11 @@ def create_app(test_config=None):
         wb = Workbook(); ws = wb.active; ws.title = 'Giving'
         ws.append(['Date', 'Contributor', 'Address line 1', 'Address line 2', 'City', 'State', 'ZIP', 'Fund', 'Payment method', 'Reference', 'Amount'])
         exported_total = Decimal('0')
+        include_subfunds = request.args.get('hide_subfunds') != '1'
         for row in rows:
             gift = row['gift']
             person = gift.person
-            for gift_date, label, line_amount in statement_lines_for_funds(gift, fund_ids):
+            for gift_date, label, line_amount in statement_lines_for_funds(gift, fund_ids, include_subfunds=include_subfunds):
                 exported_total += line_amount
                 ws.append([
                     gift_date.isoformat(), excel_safe(person.name),
