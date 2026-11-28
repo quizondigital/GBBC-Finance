@@ -2904,7 +2904,9 @@ def create_app(test_config=None):
         tokens = [token for token in re.split(r'\s+', raw) if token]
         if not tokens:
             return jsonify([])
-        full_name = db.func.concat(Person.first_name, ' ', Person.last_name)
+        # Column.concat renders as || on SQLite and CONCAT() on MySQL.
+        # func.concat() always emits concat(), which SQLite only added in 3.44.
+        full_name = Person.first_name.concat(' ').concat(Person.last_name)
         query = db.select(Person).where(Person.active.is_(True))
         for token in tokens:
             pattern = f'%{token}%'
