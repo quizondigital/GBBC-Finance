@@ -679,7 +679,7 @@ def test_people_search_matches_any_name_part(client):
     assert form.status_code == 200
     assert b'person_search' in form.data
     assert b'person_search.js' in form.data
-    assert b'Type at least 2 letters' in form.data
+    assert b'Type a name or record number' in form.data
     assert client.get('/people/search?q=a').status_code == 200
     assert client.get('/people/search?q=a').get_json() == []
     with client.application.app_context():
@@ -1030,6 +1030,160 @@ def test_reconciliation_is_audited_and_role_limited(client):
     audit_page = client.get('/admin/audit').data
     assert b'Matched bank deposit' in audit_page
     assert 'Reconciled: No → Yes'.encode() in audit_page
+
+def test_person_record_numbers_are_unique_and_start_at_1001(client):
+    login(client, 'sally@example.org')
+    with client.application.app_context():
+        ada = db.session.get(Person, 1)
+        assert ada.record_number == 1001
+    listing = client.get('/people').data
+    assert b'>Record<' not in listing
+    assert b'>1001<' not in listing
+    created = client.post('/people/new', data={
+        'csrf_token': token(client),
+        'first_name': 'Nora',
+        'last_name': 'Record',
+        'member_type': 'Member',
+    }, follow_redirects=True)
+    assert b'Person saved' in created.data
+    with client.application.app_context():
+        nora = db.session.scalar(db.select(Person).filter_by(last_name='Record'))
+        assert nora.record_number == 1002
+        nora_id = nora.id
+        nora_number = nora.record_number
+    edit_page = client.get(f'/people/{nora_id}/edit').data
+    assert b'1002' in edit_page
+    found = client.get('/people?q=1002').data
+    assert b'Nora Record' in found
+    assert b'Ada Member' not in found
+    search = client.get('/people/search?q=1001').get_json()
+    assert any(item['record_number'] == 1001 and item['name'] == 'Ada Member' for item in search)
+    deleted = client.post(f'/people/{nora_id}/delete', data={
+        'csrf_token': token(client), 'audit_reason': 'Record number check',
+    }, follow_redirects=True)
+    assert b'deleted' in deleted.data
+    again = client.post('/people/new', data={
+        'csrf_token': token(client),
+        'first_name': 'Owen',
+        'last_name': 'Next',
+        'member_type': 'Non-member',
+    }, follow_redirects=True)
+    assert b'Person saved' in again.data
+    with client.application.app_context():
+        owen = db.session.scalar(db.select(Person).filter_by(last_name='Next'))
+        assert owen.record_number == 1003
+        assert owen.record_number != nora_number
+        numbers = [person.record_number for person in db.session.scalars(db.select(Person)).all()]
+        assert len(numbers) == len(set(numbers))
+        assert all(isinstance(number, int) and 1001 <= number <= 9999 for number in numbers)
+
+def test_combined_statement_remembers_relationship(client):
+    login(client, 'sally@example.org')
+    with client.application.app_context():
+        db.session.add(Person(first_name='Ben', last_name='Related', member_type='Member'))
+        db.session.add(Person(first_name='Cara', last_name='Other', member_type='Member'))
+        db.session.flush()
+        ben = db.session.scalar(db.select(Person).filter_by(last_name='Related'))
+        cara = db.session.scalar(db.select(Person).filter_by(last_name='Other'))
+        ben_id, cara_id = ben.id, cara.id
+        ben_number, cara_number = ben.record_number, cara.record_number
+        ada_number = db.session.get(Person, 1).record_number
+        db.session.add(Gift(person_id=1, fiscal_year_id=1, fund_id=1, date=date(2026, 9, 1), amount=40, method='Check', entered_by_id=1))
+        db.session.add(Gift(person_id=ben_id, fiscal_year_id=1, fund_id=1, date=date(2026, 9, 2), amount=15, method='Cash', entered_by_id=1))
+        db.session.commit()
+    reports = client.get('/reports').data
+    assert b'statement_combine.js' in reports
+    assert b'Combine this letter with other people?' in reports
+    assert b'Remember this relationship' in reports
+    options = client.get('/reports/statements/1/combine').get_json()
+    assert options['checked_ids'] == [1]
+    assert any(item['id'] == ben_id and item['name'] == 'Ben Related' for item in options['people'])
+    combined = client.post('/reports/statements/1.pdf?year_id=1', data={
+        'csrf_token': token(client),
+        'person_id': ['1', str(ben_id)],
+        'letter_person_id': str(ben_id),
+        'remember_relationship': '1',
+    })
+    assert combined.status_code == 200
+    assert combined.data.startswith(b'%PDF')
+    letter = pdf_text(combined.data)
+    assert 'Ben Related' in letter
+    assert 'Dear Ben' in letter
+    with client.application.app_context():
+        expected = ', '.join(str(number) for number in sorted([ada_number, ben_number]))
+        assert db.session.get(Person, 1).relationship == expected
+        assert db.session.get(Person, ben_id).relationship == expected
+        assert (db.session.get(Person, cara_id).relationship or '') == ''
+    again = client.get('/reports/statements/1/combine').get_json()
+    assert set(again['checked_ids']) == {1, ben_id}
+    from_ben = client.get(f'/reports/statements/{ben_id}/combine').get_json()
+    assert set(from_ben['checked_ids']) == {1, ben_id}
+    single = client.get('/reports/statements/1.pdf?year_id=1')
+    assert single.status_code == 200 and single.data.startswith(b'%PDF')
+
+def test_people_page_shows_relationship_indicator(client):
+    login(client, 'sally@example.org')
+    with client.application.app_context():
+        db.session.add(Person(first_name='Ben', last_name='Related', member_type='Member'))
+        db.session.add(Person(first_name='Cara', last_name='Alone', member_type='Member'))
+        db.session.flush()
+        ben = db.session.scalar(db.select(Person).filter_by(last_name='Related'))
+        ada = db.session.get(Person, 1)
+        ada.relationship = f'{ada.record_number}, {ben.record_number}'
+        ben.relationship = ada.relationship
+        db.session.commit()
+        ben_name = ben.name
+    listing = client.get('/people').data.decode()
+    assert 'Show related people for Ada Member' in listing
+    assert 'Show related people for Ben Related' in listing
+    assert 'Show related people for Cara Alone' not in listing
+    assert 'Ben Related' in listing
+    assert 'Ada Member' in listing
+    assert 'class="relationship-names"' in listing
+    assert '<span>Ben Related</span>' in listing
+
+def test_person_relationship_accepts_record_number_text(client):
+    login(client, 'sally@example.org')
+    form = client.get('/people/1/edit').data
+    assert b'name="relationship"' in form
+    saved = client.post('/people/1/edit', data={
+        'csrf_token': token(client),
+        'first_name': 'Ada',
+        'last_name': 'Member',
+        'member_type': 'Member',
+        'relationship': '1002, 1003 Household',
+        'audit_reason': 'Link related people',
+    }, follow_redirects=True)
+    assert b'Person saved' in saved.data
+    with client.application.app_context():
+        assert db.session.get(Person, 1).relationship == '1002, 1003 Household'
+    listing = client.get('/people').data
+    assert b'>Relationship<' not in listing
+    assert b'1002, 1003 Household' not in listing
+    found = client.get('/people?q=Household').data
+    assert b'Ada Member' in found
+    rejected = client.post('/people/1/edit', data={
+        'csrf_token': token(client),
+        'first_name': 'Ada',
+        'last_name': 'Member',
+        'member_type': 'Member',
+        'relationship': '1002; 1003',
+        'audit_reason': 'Invalid relationship text',
+    }, follow_redirects=True)
+    assert b'letters, numbers, commas, and spaces' in rejected.data
+    with client.application.app_context():
+        assert db.session.get(Person, 1).relationship == '1002, 1003 Household'
+    created = client.post('/people/new', data={
+        'csrf_token': token(client),
+        'first_name': 'Ben',
+        'last_name': 'Related',
+        'member_type': 'Member',
+        'relationship': '1001',
+    }, follow_redirects=True)
+    assert b'Person saved' in created.data
+    with client.application.app_context():
+        ben = db.session.scalar(db.select(Person).filter_by(last_name='Related'))
+        assert ben.relationship == '1001'
 
 def test_person_names_are_title_cased_on_save_and_import(client):
     login(client, 'sally@example.org')

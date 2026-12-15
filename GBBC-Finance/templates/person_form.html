@@ -9,6 +9,13 @@
 <section class="card form-card">
   <form method="post" class="form-grid">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Record number
+      {% if person %}
+      <input value="{{ person.record_number }}" readonly>
+      {% else %}
+      <input value="Assigned when saved" readonly>
+      {% endif %}
+    </label>
     <label>First name <em>required</em>
       <input name="first_name" required value="{{ person.first_name if person else '' }}">
     </label>
@@ -47,6 +54,10 @@
     </label>
     <label>ZIP code
       <input name="zip_code" value="{{ person.zip_code if person else '' }}" inputmode="numeric" placeholder="08812" autocomplete="postal-code" pattern="\d{5}(-\d{4})?">
+    </label>
+    <label class="span-2">Relationship
+      <input name="relationship" maxlength="255" value="{{ person.relationship if person else '' }}" pattern="[A-Za-z0-9, ]*" placeholder="1002, 1003" aria-describedby="relationship-help">
+      <small id="relationship-help" class="field-hint">Letters, numbers, commas, and spaces. Related people can be listed by record number.</small>
     </label>
     {% if person %}{% include '_audit_reason.html' %}{% endif %}
     <div class="form-actions">

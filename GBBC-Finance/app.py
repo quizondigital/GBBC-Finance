@@ -105,11 +105,71 @@ class Person(db.Model):
     email = db.Column(db.String(255), default='')
     phone = db.Column(db.String(50), default='')
     active = db.Column(db.Boolean, default=True, nullable=False)
+    record_number = db.Column(db.Integer, unique=True, nullable=True)
+    relationship = db.Column(db.String(255), default='')
     @property
     def name(self): return f'{self.first_name} {self.last_name}'
     @property
     def address_display(self):
         return ', '.join(person_address_lines(self)) or ''
+
+RELATIONSHIP_PATTERN = re.compile(r'^[A-Za-z0-9, ]*$')
+
+def relationship_record_numbers(value):
+    """Record numbers mentioned in a relationship value."""
+    numbers = []
+    for token in re.findall(r'\d+', value or ''):
+        number = int(token)
+        if number not in numbers:
+            numbers.append(number)
+    return numbers
+
+def relationship_member_ids(person):
+    """People already linked to this person, including the person."""
+    ids = {person.id}
+    numbers = relationship_record_numbers(person.relationship)
+    if numbers:
+        matches = db.session.scalars(db.select(Person).where(Person.record_number.in_(numbers))).all()
+        ids.update(match.id for match in matches)
+    return sorted(ids)
+
+def related_people_map(people):
+    """Map each person id to the other people linked by relationship record numbers."""
+    directory = db.session.scalars(db.select(Person)).all()
+    by_record = {person.record_number: person for person in directory if person.record_number}
+    listed_by = {}
+    for person in directory:
+        for number in relationship_record_numbers(person.relationship):
+            listed_by.setdefault(number, []).append(person)
+    related = {}
+    for person in people:
+        found = []
+        seen = {person.id}
+        for number in relationship_record_numbers(person.relationship):
+            other = by_record.get(number)
+            if other is not None and other.id not in seen:
+                found.append(other)
+                seen.add(other.id)
+        for other in listed_by.get(person.record_number, []):
+            if other.id not in seen:
+                found.append(other)
+                seen.add(other.id)
+        found.sort(key=lambda item: ((item.last_name or '').lower(), (item.first_name or '').lower(), item.id))
+        related[person.id] = found
+    return related
+
+def relationship_value_for(people):
+    numbers = sorted(person.record_number for person in people if person.record_number)
+    return ', '.join(str(number) for number in numbers)
+
+def normalize_relationship(value):
+    """Keep letters, numbers, commas, and spaces for later record-number links."""
+    text = (value or '').strip()
+    if len(text) > 255:
+        raise ValueError('Relationship must be 255 characters or fewer.')
+    if not RELATIONSHIP_PATTERN.fullmatch(text):
+        raise ValueError('Relationship can contain only letters, numbers, commas, and spaces.')
+    return text
 
 def normalize_person_name(value):
     """Title-case each word: first letter uppercase, the rest lowercase."""
@@ -124,6 +184,77 @@ def _normalize_person_first_name(target, value, oldvalue, initiator):
 @event.listens_for(Person.last_name, 'set', retval=True)
 def _normalize_person_last_name(target, value, oldvalue, initiator):
     return normalize_person_name(value)
+
+PERSON_RECORD_START = 1001
+PERSON_RECORD_MAX = 9999
+PERSON_RECORD_SEQ_KEY = 'person_record_number_next'
+
+def parse_person_record_number(value):
+    if value in (None, ''):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if PERSON_RECORD_START <= number <= PERSON_RECORD_MAX:
+        return number
+    return None
+
+def allocate_person_record_number(connection):
+    """Return the next unused 4-digit record number, starting at 1001."""
+    max_existing = connection.execute(db.select(db.func.max(Person.record_number))).scalar()
+    stored = connection.execute(
+        db.select(Setting.value).where(Setting.key == PERSON_RECORD_SEQ_KEY)
+    ).scalar()
+    next_number = PERSON_RECORD_START
+    if max_existing is not None:
+        next_number = max(next_number, int(max_existing) + 1)
+    if stored not in (None, ''):
+        try:
+            next_number = max(next_number, int(stored))
+        except (TypeError, ValueError):
+            pass
+    if next_number > PERSON_RECORD_MAX:
+        raise ValueError('No 4-digit person record numbers remain.')
+    following = str(next_number + 1)
+    if stored is None:
+        connection.execute(Setting.__table__.insert().values(key=PERSON_RECORD_SEQ_KEY, value=following))
+    else:
+        connection.execute(
+            Setting.__table__.update().where(Setting.__table__.c.key == PERSON_RECORD_SEQ_KEY).values(value=following)
+        )
+    return next_number
+
+def remember_person_record_number(connection, number):
+    """Keep the sequence ahead of a record number that was restored or assigned."""
+    stored = connection.execute(
+        db.select(Setting.value).where(Setting.key == PERSON_RECORD_SEQ_KEY)
+    ).scalar()
+    following = number + 1
+    if stored not in (None, ''):
+        try:
+            following = max(following, int(stored))
+        except (TypeError, ValueError):
+            pass
+    if stored is None:
+        connection.execute(Setting.__table__.insert().values(key=PERSON_RECORD_SEQ_KEY, value=str(following)))
+    else:
+        connection.execute(
+            Setting.__table__.update().where(Setting.__table__.c.key == PERSON_RECORD_SEQ_KEY).values(value=str(following))
+        )
+
+@event.listens_for(Person, 'before_insert')
+def _assign_person_record_number(mapper, connection, target):
+    wanted = parse_person_record_number(target.record_number)
+    if wanted is not None:
+        taken = connection.execute(
+            db.select(Person.id).where(Person.record_number == wanted)
+        ).first()
+        if taken is None:
+            target.record_number = wanted
+            remember_person_record_number(connection, wanted)
+            return
+    target.record_number = allocate_person_record_number(connection)
 
 class FiscalYear(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -586,15 +717,15 @@ def build_year_backup_workbook(year):
     ws_people = wb.active
     ws_people.title = 'People'
     ws_people.append([
-        'id', 'first_name', 'last_name', 'member_type', 'address_line1', 'address_line2',
-        'city', 'state', 'zip_code', 'email', 'phone', 'active',
+        'id', 'record_number', 'first_name', 'last_name', 'member_type', 'address_line1', 'address_line2',
+        'city', 'state', 'zip_code', 'email', 'phone', 'active', 'relationship',
     ])
     for person in people:
         ws_people.append([
-            person.id, person.first_name, person.last_name, person.member_type,
+            person.id, person.record_number or '', person.first_name, person.last_name, person.member_type,
             person.address_line1 or '', person.address_line2 or '', person.city or '',
             person.state or '', person.zip_code or '', person.email or '', person.phone or '',
-            'yes' if person.active else 'no',
+            'yes' if person.active else 'no', person.relationship or '',
         ])
 
     ws_gifts = wb.create_sheet('Contributions')
@@ -707,12 +838,20 @@ def parse_backup_workbook(file_storage_or_path, expected_year):
 def apply_year_backup_restore(payload, year, actor):
     """Restore people/users upserts and replace year contributions + year audit rows."""
     # People upsert
+    used_record_numbers = {
+        number for number in db.session.scalars(db.select(Person.record_number)).all() if number
+    }
     for row in payload['people']:
         person_id = int(row['id']) if row.get('id') not in (None, '') else None
         person = db.session.get(Person, person_id) if person_id else None
-        if person is None:
+        created = person is None
+        if created:
             person = Person(id=person_id) if person_id else Person()
             db.session.add(person)
+            wanted = parse_person_record_number(row.get('record_number'))
+            if wanted and wanted not in used_record_numbers:
+                person.record_number = wanted
+                used_record_numbers.add(wanted)
         person.first_name = _cell_str(row.get('first_name'))[:100]
         person.last_name = _cell_str(row.get('last_name'))[:100]
         person.member_type = _cell_str(row.get('member_type')) or 'Non-member'
@@ -726,7 +865,18 @@ def apply_year_backup_restore(payload, year, actor):
         person.email = _cell_str(row.get('email'))[:255]
         person.phone = _cell_str(row.get('phone'))[:50]
         person.active = _cell_bool(row.get('active'), True)
+        if 'relationship' in row:
+            try:
+                person.relationship = normalize_relationship(_cell_str(row.get('relationship')))
+            except ValueError:
+                person.relationship = person.relationship or ''
+        if not created and person.record_number is None:
+            wanted = parse_person_record_number(row.get('record_number'))
+            if wanted and wanted not in used_record_numbers:
+                person.record_number = wanted
+                used_record_numbers.add(wanted)
     db.session.flush()
+    backfill_person_record_numbers()
 
     # Users upsert (keep the acting administrator signed in and active)
     for row in payload['users']:
@@ -938,7 +1088,19 @@ def ensure_schema():
             db.session.commit()
     if 'person' not in tables:
         return
+    inspector = inspect(db.engine)
     cols = {col['name'] for col in inspector.get_columns('person')}
+    if 'record_number' not in cols:
+        db.session.execute(text('ALTER TABLE person ADD COLUMN record_number INTEGER'))
+        db.session.commit()
+        cols.add('record_number')
+    if 'relationship' not in cols:
+        db.session.execute(text("ALTER TABLE person ADD COLUMN relationship VARCHAR(255) DEFAULT ''"))
+        db.session.commit()
+        cols.add('relationship')
+    backfill_person_record_numbers()
+    db.session.commit()
+    ensure_person_record_number_index()
     additions = [
         ('address_line1', 'VARCHAR(120) DEFAULT \'\''),
         ('address_line2', 'VARCHAR(120) DEFAULT \'\''),
@@ -974,6 +1136,32 @@ def ensure_schema():
                 db.session.add(Fund(name=name))
         db.session.commit()
     backfill_gift_allocations()
+
+def backfill_person_record_numbers():
+    """Give every person a unique 4-digit record number, starting at 1001."""
+    missing = db.session.scalars(
+        db.select(Person).where(Person.record_number.is_(None)).order_by(Person.id)
+    ).all()
+    if not missing:
+        return
+    connection = db.session.connection()
+    for person in missing:
+        person.record_number = allocate_person_record_number(connection)
+        db.session.flush()
+
+def ensure_person_record_number_index():
+    from sqlalchemy import inspect, text
+    inspector = inspect(db.engine)
+    indexes = inspector.get_indexes('person')
+    uniques = inspector.get_unique_constraints('person')
+    already = any(
+        index.get('unique') and list(index.get('column_names') or []) == ['record_number']
+        for index in indexes
+    ) or any(list(item.get('column_names') or []) == ['record_number'] for item in uniques)
+    if already:
+        return
+    db.session.execute(text('CREATE UNIQUE INDEX uq_person_record_number ON person (record_number)'))
+    db.session.commit()
 
 def backfill_gift_allocations():
     """Give older single-fund gifts one allocation row so reports can sum splits."""
@@ -1648,7 +1836,7 @@ def find_duplicate_person(first, last, email):
 
 PERSON_IMPORT_FIELDS = (
     'first_name', 'last_name', 'member_type', 'email', 'phone',
-    'address_line1', 'address_line2', 'city', 'state', 'zip_code',
+    'address_line1', 'address_line2', 'city', 'state', 'zip_code', 'relationship',
 )
 PERSON_IMPORT_FIELD_LABELS = {
     'first_name': 'First name',
@@ -1661,6 +1849,7 @@ PERSON_IMPORT_FIELD_LABELS = {
     'city': 'City',
     'state': 'State',
     'zip_code': 'ZIP code',
+    'relationship': 'Relationship',
 }
 
 def pagination_page_items(page, total_pages, window=2):
@@ -1769,6 +1958,7 @@ def parse_people_import_fields(row):
         'city': city,
         'state': state,
         'zip_code': zip_code,
+        'relationship': normalize_relationship(row.get('relationship')),
     }
     return fields
 
@@ -2244,7 +2434,7 @@ def polish_giving_letter_pdf(pdf_path):
         writer.write(handle)
     return polished
 
-def build_itemized_statement_pdf(person, gifts, church_name, year_label, amount_text):
+def build_itemized_statement_pdf(person, gifts, church_name, year_label, amount_text, show_contributor=False):
     out = io.BytesIO()
     pdf = canvas.Canvas(out, pagesize=letter, pageCompression=0 if current_app.config.get('TESTING') else 1)
     page_w, page_h = letter
@@ -2280,7 +2470,10 @@ def build_itemized_statement_pdf(person, gifts, church_name, year_label, amount_
                 y = start_page()
                 pdf.setFont('Helvetica', 10)
             pdf.drawString(left, y, gift_date.isoformat())
-            pdf.drawString(140, y, label[:50])
+            line_label = label
+            if show_contributor and gift.person is not None:
+                line_label = f'{gift.person.name}: {label}'
+            pdf.drawString(140, y, line_label[:50])
             pdf.drawRightString(left + width, y, f'${line_amount:,.2f}')
             y -= 18
     pdf.setFont('Helvetica-Bold', 11)
@@ -2560,11 +2753,13 @@ def create_app(test_config=None):
     @require('people_view')
     def people():
         sort_keys = {
+            'record': Person.record_number,
             'name': (Person.last_name, Person.first_name),
             'type': Person.member_type,
             'contact': Person.email,
             'address': (Person.city, Person.address_line1, Person.last_name),
             'status': Person.active,
+            'relationship': Person.relationship,
         }
         term = request.args.get('q', '').strip()
         sort = request.args.get('sort', 'name')
@@ -2575,7 +2770,15 @@ def create_app(test_config=None):
             direction = 'asc'
         filters = []
         if term:
-            filters.append(db.or_(Person.first_name.ilike(f'%{term}%'), Person.last_name.ilike(f'%{term}%'), Person.email.ilike(f'%{term}%')))
+            matches = [
+                Person.first_name.ilike(f'%{term}%'),
+                Person.last_name.ilike(f'%{term}%'),
+                Person.email.ilike(f'%{term}%'),
+                Person.relationship.ilike(f'%{term}%'),
+            ]
+            if any(char.isdigit() for char in term):
+                matches.append(db.cast(Person.record_number, db.String).ilike(f'%{term}%'))
+            filters.append(db.or_(*matches))
         count_query = db.select(db.func.count()).select_from(Person)
         if filters:
             count_query = count_query.where(*filters)
@@ -2593,6 +2796,7 @@ def create_app(test_config=None):
         return render_template(
             'people.html',
             people=people_rows,
+            related_people=related_people_map(people_rows),
             q=term,
             sort=sort,
             direction=direction,
@@ -2636,6 +2840,7 @@ def create_app(test_config=None):
             else:
                 try:
                     line1, line2, city, state, zip_code = read_person_address(request.form)
+                    relationship = normalize_relationship(request.form.get('relationship'))
                     reason = require_audit_reason(required=person is not None)
                 except ValueError as exc:
                     flash(str(exc), 'error')
@@ -2645,6 +2850,7 @@ def create_app(test_config=None):
                         'First name': person.first_name, 'Last name': person.last_name, 'Member type': person.member_type,
                         'Email': person.email, 'Phone': person.phone, 'Address line 1': person.address_line1,
                         'Address line 2': person.address_line2, 'City': person.city, 'State': person.state, 'ZIP': person.zip_code,
+                        'Relationship': person.relationship or '',
                     }
                     if creating:
                         person = Person(); db.session.add(person)
@@ -2652,6 +2858,7 @@ def create_app(test_config=None):
                     person.email = request.form.get('email', '').strip(); person.phone = request.form.get('phone', '').strip()
                     person.address_line1 = line1; person.address_line2 = line2
                     person.city = city; person.state = state; person.zip_code = zip_code
+                    person.relationship = relationship
                     db.session.flush()
                     if creating:
                         audit('create', 'person', person.id, summary=person.name)
@@ -2660,6 +2867,7 @@ def create_app(test_config=None):
                             'First name': person.first_name, 'Last name': person.last_name, 'Member type': person.member_type,
                             'Email': person.email, 'Phone': person.phone, 'Address line 1': person.address_line1,
                             'Address line 2': person.address_line2, 'City': person.city, 'State': person.state, 'ZIP': person.zip_code,
+                            'Relationship': person.relationship or '',
                         }
                         changes = [(label, before[label], after[label]) for label in before]
                         audit('update', 'person', person.id, summary=person.name, reason=reason, changes=changes)
@@ -2731,7 +2939,7 @@ def create_app(test_config=None):
     @app.route('/people/template.csv')
     @require('people_write')
     def people_template():
-        header = 'first_name,last_name,member_type,email,phone,address_line1,address_line2,city,state,zip_code\n'
+        header = 'first_name,last_name,member_type,email,phone,address_line1,address_line2,city,state,zip_code,relationship\n'
         content = io.BytesIO(header.encode('utf-8'))
         return send_file(content, as_attachment=True, download_name='GBBC_people_template.csv', mimetype='text/csv')
 
@@ -2910,13 +3118,14 @@ def create_app(test_config=None):
         query = db.select(Person).where(Person.active.is_(True))
         for token in tokens:
             pattern = f'%{token}%'
-            query = query.where(
-                db.or_(
-                    Person.first_name.ilike(pattern),
-                    Person.last_name.ilike(pattern),
-                    full_name.ilike(pattern),
-                )
-            )
+            matches = [
+                Person.first_name.ilike(pattern),
+                Person.last_name.ilike(pattern),
+                full_name.ilike(pattern),
+            ]
+            if token.isdigit():
+                matches.append(db.cast(Person.record_number, db.String).ilike(pattern))
+            query = query.where(db.or_(*matches))
         people = db.session.scalars(query.order_by(Person.last_name, Person.first_name).limit(40)).all()
         return jsonify([
             {
@@ -2925,6 +3134,7 @@ def create_app(test_config=None):
                 'first_name': person.first_name,
                 'last_name': person.last_name,
                 'member_type': person.member_type,
+                'record_number': person.record_number,
             }
             for person in people
         ])
@@ -3326,27 +3536,35 @@ def create_app(test_config=None):
         audit('export', 'report', summary='xlsx'); db.session.commit()
         return send_file(out, download_name='GBBC_giving_report.xlsx', as_attachment=True, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
-    @app.route('/reports/statements/<int:person_id>.pdf')
+    @app.get('/reports/statements/<int:person_id>/combine')
     @require('statements')
-    def statement(person_id):
+    def statement_combine_options(person_id):
         person = db.get_or_404(Person, person_id)
-        gifts = [x for x in filtered_gifts() if x.person_id == person_id]
+        people = db.session.scalars(db.select(Person).order_by(Person.last_name, Person.first_name)).all()
+        return jsonify({
+            'person_id': person.id,
+            'checked_ids': relationship_member_ids(person),
+            'people': [
+                {'id': item.id, 'name': item.name, 'record_number': item.record_number}
+                for item in people
+            ],
+        })
+
+    def build_statement_pdf(letter_person, gifts, show_contributor=False):
         church_setting = db.session.get(Setting, 'church_name')
         church_name = church_setting.value if church_setting else 'Green Brook Baptist Church'
         year_label = statement_year_label(gifts)
-        total = sum((x.amount for x in gifts), Decimal('0'))
+        total = sum((gift.amount for gift in gifts), Decimal('0'))
         amount_text = f'${total:,.2f}'
         docx_path = pdf_path = None
         try:
-            docx_path = render_giving_letter_docx(person, year_label, amount_text)
+            docx_path = render_giving_letter_docx(letter_person, year_label, amount_text)
             pdf_path = convert_docx_to_pdf(docx_path)
             letter_pdf = io.BytesIO(pdf_path.read_bytes())
-            itemized_pdf = build_itemized_statement_pdf(person, gifts, church_name, year_label, amount_text)
-            out = merge_pdf_bytes(letter_pdf, itemized_pdf)
-        except Exception as exc:
-            current_app.logger.exception('Giving letter template rendering failed')
-            flash(f'Could not generate the giving letter from the Word template: {exc}', 'error')
-            return redirect(url_for('reports'))
+            itemized_pdf = build_itemized_statement_pdf(
+                letter_person, gifts, church_name, year_label, amount_text, show_contributor=show_contributor,
+            )
+            return merge_pdf_bytes(letter_pdf, itemized_pdf)
         finally:
             for path in (docx_path, pdf_path):
                 if path and Path(path).exists():
@@ -3354,7 +3572,62 @@ def create_app(test_config=None):
                         Path(path).unlink()
                     except OSError:
                         pass
-        audit('export', 'statement', person_id); db.session.commit()
+
+    @app.route('/reports/statements/<int:person_id>.pdf', methods=['GET', 'POST'])
+    @require('statements')
+    def statement(person_id):
+        person = db.get_or_404(Person, person_id)
+        selected = [person]
+        letter_person = person
+        if request.method == 'POST':
+            requested_ids = []
+            for raw in request.form.getlist('person_id'):
+                try:
+                    requested_ids.append(int(raw))
+                except (TypeError, ValueError):
+                    abort(400)
+            if person_id not in requested_ids:
+                requested_ids.append(person_id)
+            unique_ids = []
+            for item_id in requested_ids:
+                if item_id not in unique_ids:
+                    unique_ids.append(item_id)
+            selected = []
+            for item_id in unique_ids:
+                item = db.session.get(Person, item_id)
+                if item is None:
+                    abort(400)
+                selected.append(item)
+            letter_person_id = request.form.get('letter_person_id', type=int) or person_id
+            letter_person = next((item for item in selected if item.id == letter_person_id), None)
+            if letter_person is None:
+                abort(400)
+        selected_ids = {item.id for item in selected}
+        gifts = [gift for gift in filtered_gifts() if gift.person_id in selected_ids]
+        try:
+            out = build_statement_pdf(letter_person, gifts, show_contributor=len(selected) > 1)
+        except Exception as exc:
+            current_app.logger.exception('Giving letter template rendering failed')
+            if request.method == 'POST':
+                return ('Could not generate the giving letter from the Word template.', 500)
+            flash(f'Could not generate the giving letter from the Word template: {exc}', 'error')
+            return redirect(url_for('reports'))
+        if request.method == 'POST' and request.form.get('remember_relationship') == '1' and len(selected) > 1:
+            value = relationship_value_for(selected)
+            if len(value) > 255:
+                return ('The selected relationship is too long to save.', 400)
+            previous = set(relationship_record_numbers(person.relationship))
+            for item in selected:
+                item.relationship = value
+            if previous:
+                former = db.session.scalars(db.select(Person).where(Person.record_number.in_(previous))).all()
+                selected_ids = {item.id for item in selected}
+                for other in former:
+                    if other.id not in selected_ids and set(relationship_record_numbers(other.relationship)) == previous:
+                        other.relationship = ''
+            audit('update', 'person', person_id, summary=f'Remembered statement relationship {value}')
+        audit('export', 'statement', person_id)
+        db.session.commit()
         return send_file(out, download_name=f'GBBC_statement_{person_id}.pdf', as_attachment=True, mimetype='application/pdf')
 
     def _handle_signup_decision():

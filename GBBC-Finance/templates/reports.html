@@ -89,7 +89,7 @@
     </div>
     <div class="statement-list">
       {% for person in people %}
-      <div><span>{{ person.name }}</span><a href="{{ url_for('statement', person_id=person.id, year_id=selected_year or '') }}">PDF ↗</a></div>
+      <div><span>{{ person.name }}</span><a class="statement-pdf" href="{{ url_for('statement', person_id=person.id, year_id=selected_year or '') }}" data-person-id="{{ person.id }}" data-options-url="{{ url_for('statement_combine_options', person_id=person.id) }}" data-year-id="{{ selected_year or '' }}">PDF ↗</a></div>
       {% else %}
       <p class="empty">No people available.</p>
       {% endfor %}
@@ -142,4 +142,28 @@
   {{ render_pagination('Reports pages', report_page_url, pager, filter_args) }}
 </section>
 {% endif %}
+<div class="statement-modal" id="statement-modal" hidden data-csrf="{{ csrf_token() }}">
+  <div class="statement-dialog" role="dialog" aria-modal="true" aria-labelledby="statement-dialog-title">
+    <h2 id="statement-dialog-title">Combine this letter with other people?</h2>
+    <p class="muted">Search for people and check everyone who should be included on this giving letter.</p>
+    <label>Search people
+      <input type="search" id="statement-people-search" placeholder="Search by name or record number" autocomplete="off">
+    </label>
+    <div class="statement-people" id="statement-people"></div>
+    <fieldset class="statement-names" id="statement-names" hidden>
+      <legend>Name on the giving letter</legend>
+      <div id="statement-name-choices"></div>
+    </fieldset>
+    <label class="checkbox-row" id="statement-remember-row" hidden>
+      <input type="checkbox" id="statement-remember">
+      Remember this relationship
+    </label>
+    <p class="statement-error" id="statement-error" hidden></p>
+    <div class="form-actions">
+      <button class="button secondary" type="button" id="statement-cancel">Cancel</button>
+      <button class="button" type="button" id="statement-generate">Generate PDF</button>
+    </div>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='statement_combine.js') }}" defer></script>
 {% endblock %}

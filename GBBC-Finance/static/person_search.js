@@ -55,7 +55,7 @@
       if (index === activeIndex) item.classList.add('is-active');
       item.innerHTML =
         '<span class="person-search-name">' + highlight(person.name, input.value) + '</span>' +
-        '<small>' + (person.member_type || '') + '</small>';
+        '<small>' + (person.record_number ? person.record_number + ' · ' : '') + (person.member_type || '') + '</small>';
       item.addEventListener('mousedown', function (event) {
         event.preventDefault();
         selectPerson(person);
