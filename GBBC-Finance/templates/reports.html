@@ -142,6 +142,15 @@
   {{ render_pagination('Reports pages', report_page_url, pager, filter_args) }}
 </section>
 {% endif %}
+<style>
+.statement-modal{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:20px;background:rgba(20,42,28,.45)}
+.statement-modal[hidden]{display:none !important}
+.statement-dialog{width:min(100%,560px);max-height:calc(100vh - 40px);overflow:auto;background:#fff;border-radius:16px;padding:22px;display:grid;gap:14px;box-shadow:0 20px 50px rgba(25,58,38,.13)}
+.statement-dialog h2{margin:0;font-size:22px}
+.statement-people{max-height:240px;overflow:auto;border:1px solid #d8dfd8;border-radius:9px;padding:8px 10px;display:grid;gap:6px}
+.statement-names{border:1px solid #d8dfd8;border-radius:9px;padding:10px 12px;display:grid;gap:6px}
+.statement-names[hidden],#statement-remember-row[hidden]{display:none !important}
+</style>
 <div class="statement-modal" id="statement-modal" hidden data-csrf="{{ csrf_token() }}">
   <div class="statement-dialog" role="dialog" aria-modal="true" aria-labelledby="statement-dialog-title">
     <h2 id="statement-dialog-title">Combine this letter with other people?</h2>
@@ -165,5 +174,5 @@
     </div>
   </div>
 </div>
-<script src="{{ url_for('static', filename='statement_combine.js') }}" defer></script>
+<script src="{{ static_asset('statement_combine.js') }}" defer></script>
 {% endblock %}

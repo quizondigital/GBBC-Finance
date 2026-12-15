@@ -133,7 +133,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .relationship-popup span{font-size:13px;color:#21342d;display:block}
 .relationship-names[hidden]{display:none}
 .statement-modal{position:fixed;inset:0;background:rgba(20,42,28,.45);display:grid;place-items:center;z-index:40;padding:20px}
-.statement-modal[hidden]{display:none}
+.statement-modal[hidden]{display:none !important}
 .statement-dialog{width:min(100%,560px);max-height:calc(100vh - 40px);overflow:auto;background:#fff;border-radius:16px;padding:22px;display:grid;gap:14px;box-shadow:0 20px 50px #193a2620}
 .statement-dialog h2{margin:0;font-size:22px}
 .statement-people{max-height:240px;overflow:auto;border:1px solid #d8dfd8;border-radius:9px;padding:8px 10px;display:grid;gap:6px}

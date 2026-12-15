@@ -2582,6 +2582,14 @@ def create_app(test_config=None):
             if not secrets.compare_digest(session['csrf'], request.form.get('csrf_token', '')): abort(400)
         session.permanent = True
 
+    def static_asset(filename):
+        path = Path(app.static_folder or '') / filename
+        try:
+            version = str(int(path.stat().st_mtime))
+        except OSError:
+            version = '1'
+        return url_for('static', filename=filename, v=version)
+
     @app.context_processor
     def context():
         def can(permission): return bool(g.user and permission in PERMISSIONS.get(g.user.role, set()))
@@ -2591,6 +2599,7 @@ def create_app(test_config=None):
             'inactivity_timeout_seconds': current_app.config.get('INACTIVITY_TIMEOUT_SECONDS', INACTIVITY_TIMEOUT_SECONDS),
             'can': can,
             'csrf_token': lambda: session['csrf'],
+            'static_asset': static_asset,
             'roles': ROLES,
             'signup_roles': SIGNUP_ROLES,
             'today': date.today(),
